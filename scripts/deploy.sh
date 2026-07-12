@@ -1,11 +1,156 @@
 #!/usr/bin/env bash
+# deploy.sh — Deploy all six water-credits contracts in the correct order.
+#
+# Usage:
+#   ./scripts/deploy.sh [--network <local|testnet|mainnet>] [--account <key-name>]
+#
+# Options:
+#   --network   Target Soroban network (default: local)
+#   --account   Soroban key name to use for signing (default: default)
+#
+# Outputs:
+#   .env.deployed   Contract addresses written as KEY=VALUE pairs
+
 set -euo pipefail
 
-echo "Building contracts..."
-cargo build --target wasm32-unknown-unknown --release
+# ── Defaults ─────────────────────────────────────────────────────────────────
+NETWORK="local"
+ACCOUNT="default"
+ENV_FILE=".env.deployed"
+WASM_DIR="target/wasm32-unknown-unknown/release"
 
-echo "Deploying contracts to local devnet..."
-# TODO: Add soroban CLI deploy commands
-# soroban contract deploy --wasm target/wasm32-unknown-unknown/release/credit_token.wasm --network local
+# ── Argument parsing ──────────────────────────────────────────────────────────
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --network)
+      NETWORK="${2:?'--network requires a value (local, testnet, mainnet)'}"
+      shift 2
+      ;;
+    --account)
+      ACCOUNT="${2:?'--account requires a value'}"
+      shift 2
+      ;;
+    -h|--help)
+      head -n 15 "$0" | grep '^#' | sed 's/^# \?//'
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+done
 
-echo "Done."
+# ── Validate network ──────────────────────────────────────────────────────────
+case "$NETWORK" in
+  local|testnet|mainnet) ;;
+  *)
+    echo "Error: --network must be one of: local, testnet, mainnet" >&2
+    exit 1
+    ;;
+esac
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+log()  { echo "[deploy] $*"; }
+fail() { echo "[deploy] ERROR: $*" >&2; exit 1; }
+
+# deploy_contract <wasm-stem>
+# Deploys a single WASM and returns the contract ID via stdout.
+deploy_contract() {
+  local stem="$1"
+  local wasm="$WASM_DIR/${stem}.wasm"
+  [[ -f "$wasm" ]] || fail "WASM not found: $wasm — did the build succeed?"
+
+  log "Deploying $stem …"
+  local contract_id
+  contract_id=$(soroban contract deploy \
+    --wasm "$wasm" \
+    --network "$NETWORK" \
+    --source "$ACCOUNT" \
+    2>/dev/null) \
+    || fail "Failed to deploy $stem"
+
+  echo "$contract_id"
+}
+
+# install_contract <wasm-stem>
+# Uploads a WASM to the ledger and returns its hash (used by the factory).
+install_contract() {
+  local stem="$1"
+  local wasm="$WASM_DIR/${stem}.wasm"
+  [[ -f "$wasm" ]] || fail "WASM not found: $wasm"
+
+  log "Installing $stem WASM (upload only) …"
+  local hash
+  hash=$(soroban contract install \
+    --wasm "$wasm" \
+    --network "$NETWORK" \
+    --source "$ACCOUNT" \
+    2>/dev/null) \
+    || fail "Failed to install $stem"
+
+  echo "$hash"
+}
+
+# ── Build ─────────────────────────────────────────────────────────────────────
+log "Building contracts for network: $NETWORK"
+cargo build --target wasm32-unknown-unknown --release \
+  || fail "cargo build failed"
+
+# ── Deploy — order matters (dependencies first) ───────────────────────────────
+#
+# 1. governance          — no upstream deps
+# 2. project_registry    — no upstream deps
+# 3. retirement_registry — no upstream deps
+# 4. credit_token        — install only (factory deploys instances on demand)
+# 5. credit_factory      — needs credit_token WASM hash
+# 6. verification_oracle — needs credit_factory address
+
+log "Starting deployment to '$NETWORK' …"
+
+GOVERNANCE_ID=$(deploy_contract "governance")
+log "  governance          → $GOVERNANCE_ID"
+
+PROJECT_REGISTRY_ID=$(deploy_contract "project_registry")
+log "  project_registry    → $PROJECT_REGISTRY_ID"
+
+RETIREMENT_REGISTRY_ID=$(deploy_contract "retirement_registry")
+log "  retirement_registry → $RETIREMENT_REGISTRY_ID"
+
+CREDIT_TOKEN_WASM_HASH=$(install_contract "credit_token")
+log "  credit_token (hash) → $CREDIT_TOKEN_WASM_HASH"
+
+CREDIT_FACTORY_ID=$(deploy_contract "credit_factory")
+log "  credit_factory      → $CREDIT_FACTORY_ID"
+
+VERIFICATION_ORACLE_ID=$(deploy_contract "verification_oracle")
+log "  verification_oracle → $VERIFICATION_ORACLE_ID"
+
+# ── Print summary ─────────────────────────────────────────────────────────────
+echo ""
+echo "═══════════════════════════════════════════════════════"
+echo "  Deployment complete — network: $NETWORK"
+echo "═══════════════════════════════════════════════════════"
+printf "  %-30s %s\n" "governance:"          "$GOVERNANCE_ID"
+printf "  %-30s %s\n" "project_registry:"    "$PROJECT_REGISTRY_ID"
+printf "  %-30s %s\n" "retirement_registry:" "$RETIREMENT_REGISTRY_ID"
+printf "  %-30s %s\n" "credit_token (hash):" "$CREDIT_TOKEN_WASM_HASH"
+printf "  %-30s %s\n" "credit_factory:"      "$CREDIT_FACTORY_ID"
+printf "  %-30s %s\n" "verification_oracle:" "$VERIFICATION_ORACLE_ID"
+echo "═══════════════════════════════════════════════════════"
+echo ""
+
+# ── Write .env.deployed ───────────────────────────────────────────────────────
+cat > "$ENV_FILE" <<EOF
+# Auto-generated by scripts/deploy.sh on $(date -u +"%Y-%m-%dT%H:%M:%SZ")
+# Network: $NETWORK
+NETWORK=$NETWORK
+GOVERNANCE_CONTRACT_ID=$GOVERNANCE_ID
+PROJECT_REGISTRY_CONTRACT_ID=$PROJECT_REGISTRY_ID
+RETIREMENT_REGISTRY_CONTRACT_ID=$RETIREMENT_REGISTRY_ID
+CREDIT_TOKEN_WASM_HASH=$CREDIT_TOKEN_WASM_HASH
+CREDIT_FACTORY_CONTRACT_ID=$CREDIT_FACTORY_ID
+VERIFICATION_ORACLE_CONTRACT_ID=$VERIFICATION_ORACLE_ID
+EOF
+
+log "Addresses written to $ENV_FILE"
